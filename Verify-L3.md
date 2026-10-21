@@ -1,3 +1,5 @@
+```shell
+
 #!/usr/bin/env bash
 # =============================================================================
 # verify_qwen_mooncake.sh — 验证 Qwen + mooncake L3 服务
@@ -90,3 +92,5 @@ else
   echo " 结果: $PASS 项通过, $FAIL 项失败 ❌（详见 $LOG_DIR/）"
   exit 1
 fi
+
+```
