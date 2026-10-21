@@ -4,12 +4,15 @@
 # =============================================================================
 # verify_qwen_mooncake.sh — 验证 Qwen + mooncake L3 服务
 #   1) 健康检查  2) 基础推理  3) L3 写入生效（master 对象/容量增长）
-#   4) 前缀缓存命中  5) 数据完整性（重启清 L1/L2 后从 L3 读回校验）
-# 用法：bash verify_qwen_mooncake.sh           # 默认包含数据完整性测试（会重启一次 server）
+#   4) 前缀缓存命中  5) 数据完整性（/flush_cache 清 L1/L2 后从 L3 读回校验）
+# 用法：bash verify_qwen_mooncake.sh           # 默认包含数据完整性测试
 #       SKIP_DEEP=1 bash verify_qwen_mooncake.sh   # 跳过数据完整性测试
 # 环境变量：PORT(9827) MASTER_PORT(50052) LOG_DIR(脚本目录/logs)
-#           RESTART_CMD  重启 server 的命令（默认用同目录 launch_mooncake_memfabric.sh）
-#           DEEP_TIMEOUT 重启后等待 health 的秒数（默认 300）
+#
+# 注意：数据完整性测试要求 server 用以下参数启动（launch_mooncake_memfabric.sh
+# 默认已带）：
+#   --enable-cache-report                     # 响应 usage 里返回 cached_tokens
+#   --hicache-storage-prefetch-policy wait_complete   # 冷读时等待 L3 prefetch 完成
 # =============================================================================
 set -eo pipefail
 
@@ -17,8 +20,6 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 PORT=${PORT:-9827}
 MASTER_PORT=${MASTER_PORT:-50052}
 LOG_DIR=${LOG_DIR:-$DIR/logs}
-DEEP_TIMEOUT=${DEEP_TIMEOUT:-300}
-RESTART_CMD=${RESTART_CMD:-}
 SKIP_DEEP=${SKIP_DEEP:-0}
 
 PASS=0; FAIL=0
@@ -93,72 +94,92 @@ else
   echo "  [INFO] 重复请求 cached-token=$CACHED（可能仍走 L1/L2，非致命）"
 fi
 
-# ---------- 5. 数据完整性（L3 读回校验） ----------
-# 思路：写入一段唯一前缀的 KV 到 L3 → 重启 server（L1/L2 池清空，L3 保留）
-#       → 再发同一请求，必须命中 L3（cached-token 接近满额）且回答与重启前一致。
-# 任何 L3 slice 丢失/损坏都会表现为 cached-token 偏低或回答不一致。
+# ---------- 5. 数据完整性（L3 读回校验，无需重启） ----------
+# 思路：唯一长 prompt 写入 L3 → /flush_cache 清掉 L1/L2（L3 保留）→ 重发同一
+# prompt，此时 L1/L2 必然 miss，命中只能来自 L3：
+#   1) cached_tokens 应接近满额（允许尾部不满一页）
+#   2) 回答与首次逐字一致
+# 需要 server 带 --enable-cache-report 与 --hicache-storage-prefetch-policy
+# wait_complete（launch_mooncake_memfabric.sh 默认已带）。
 echo ""
-echo "== 5. 数据完整性（重启后从 L3 读回） =="
+echo "== 5. 数据完整性（flush 后从 L3 读回） =="
 if [ "$SKIP_DEEP" = "1" ]; then
   echo "  [INFO] SKIP_DEEP=1，跳过数据完整性测试"
 else
-  DEEP_CMD="$RESTART_CMD"
-  if [ -z "$DEEP_CMD" ] && [ -x "$DIR/launch_mooncake_memfabric.sh" ]; then
-    DEEP_CMD="bash $DIR/launch_mooncake_memfabric.sh"
-  fi
-  if [ -z "$DEEP_CMD" ]; then
-    echo "  [SKIP] 未找到 RESTART_CMD / 同目录 launch_mooncake_memfabric.sh，无法重启 server 做 L3 读回"
-  else
-    # 唯一长 prompt（避免与其他测试的缓存混淆）
-    UNIQ=$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')
-    DPROMPT="Data integrity check $UNIQ. " && DPROMPT+=$(python3 -c 'print("The quick brown fox jumps over the lazy dog. " * 40)')
-    DREQ() {
-      curl -s -m 180 "$API/v1/chat/completions" -H "Content-Type: application/json" \
-        -d "{\"model\":\"${MODEL_NAME:-default}\",\"messages\":[{\"role\":\"user\",\"content\":\"${DPROMPT}\"}],\"max_tokens\":16,\"temperature\":0}"
-    }
-    R1_JSON=$(DREQ 2>/dev/null || true)
-    R1=$(echo "$R1_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["choices"][0]["message"]["content"])' 2>/dev/null || true)
-    PT=$(echo "$R1_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("usage",{}).get("prompt_tokens",0))' 2>/dev/null || echo 0)
-    if [ -z "$R1" ] || [ "${PT:-0}" -le 0 ] 2>/dev/null; then
-      bad "数据完整性: 基线请求失败（无回答或 prompt_tokens=0，见 server.log）"
-    else
-      echo "  基线请求完成: prompt_tokens=$PT, 回答已保存"
-      sleep 5   # 等 L3 写入
+  DEEP_OUT=$(API="$API" MODEL_NAME="${MODEL_NAME:-default}" python3 - <<'PY'
+import json, os, sys, time, urllib.request, urllib.error
 
-      # 重启 server（L1/L2 清空；master 复用，L3 数据保留）
-      echo "  重启 server（$DEEP_CMD）..."
-      pkill -f "sglang.launch_server" 2>/dev/null || true
-      sleep 3
-      nohup bash -c "$DEEP_CMD" >/dev/null 2>&1 &
-      if wait_health "$DEEP_TIMEOUT"; then
-        ok "server 重启成功（health=200）"
-      else
-        bad "server 重启失败（${DEEP_TIMEOUT}s 内 health 未就绪，见 server.log）"
-      fi
+API = os.environ["API"]
+model = os.environ.get("MODEL_NAME") or "default"
 
-      # 重启后同一 prompt：应命中 L3
-      R2_JSON=$(DREQ 2>/dev/null || true)
-      R2=$(echo "$R2_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["choices"][0]["message"]["content"])' 2>/dev/null || true)
-      sleep 3
-      L3HIT=$(grep -a "Prefill batch" "$LOG_DIR/server.log" 2>/dev/null | tail -1 | grep -o "#cached-token: [0-9]*" | awk '{print $2}' || echo 0)
-      echo "  重启后请求: cached-token=${L3HIT:-0}（prompt_tokens=$PT）"
+def chat(prompt):
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
+                       "max_tokens": 16, "temperature": 0}).encode()
+    req = urllib.request.Request(API + "/v1/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json"})
+    d = json.load(urllib.request.urlopen(req, timeout=300))
+    u = d.get("usage") or {}
+    details = u.get("prompt_tokens_details") or {}
+    return d["choices"][0]["message"]["content"], int(u.get("prompt_tokens", 0)), int(details.get("cached_tokens", 0))
 
-      # 判定 1：回答与重启前一致（temperature=0 应确定）
-      if [ -n "$R2" ] && [ "$R2" = "$R1" ]; then
-        ok "L3 读回内容与重启前一致（完整性 OK）"
-      else
-        bad "L3 读回内容与重启前不一致（数据损坏/不完整）"
-      fi
+def flush():
+    req = urllib.request.Request(API + "/flush_cache?timeout=60", method="POST")
+    try:
+        return urllib.request.urlopen(req, timeout=90).status
+    except urllib.error.HTTPError as e:
+        return e.code
 
-      # 判定 2：L3 命中接近满额（丢失 slice 会表现为 cached-token 偏低）
-      NEED=$(python3 -c "print(int($PT * 0.9))")
-      if [ "${L3HIT:-0}" -ge "$NEED" ] 2>/dev/null; then
-        ok "L3 读回覆盖 ${L3HIT}/${PT} tokens（≥90%，数据完整）"
-      else
-        bad "L3 读回仅 ${L3HIT:-0}/${PT} tokens（<90%，存在 slice 缺失——检查 fallback/注册）"
-      fi
-    fi
-  fi
+try:
+    import uuid
+    prompt = ("Data integrity check %s. " % uuid.uuid4().hex[:12]) + \
+             ("Please explain the theory of relativity in simple terms. " * 90)
+
+    r1, pt1, c1 = chat(prompt)
+    print(f"BASELINE pt={pt1} cached={c1}")
+    if pt1 <= 0 or not r1:
+        print("CHECK deep ERROR baseline 请求失败")
+        sys.exit(0)
+    time.sleep(5)          # 等 write-through 写入 L3
+
+    st = flush()
+    print(f"FLUSH http={st}")
+    if st not in (200, 201):
+        print("CHECK deep ERROR /flush_cache 不可用或失败")
+        sys.exit(0)
+    time.sleep(3)
+
+    r2, pt2, c2 = chat(prompt)
+    print(f"AFTER pt={pt2} cached={c2}")
+    if not r2:
+        print("CHECK content FAIL 重启后请求失败")
+        sys.exit(0)
+
+    # 覆盖判定：允许最后不满一页（page_size 至多 128）
+    need = max(1, pt2 - 128)
+    if c2 >= need:
+        print(f"CHECK coverage PASS L3 读回覆盖 {c2}/{pt2}（≥{need}）")
+    else:
+        print(f"CHECK coverage FAIL L3 读回覆盖 {c2}/{pt2}（<{need}，检查 --hicache-storage-prefetch-policy wait_complete / 传输层）")
+
+    # 内容判定：temperature=0，响应应逐字一致
+    if r2 == r1:
+        print("CHECK content PASS 回答与 flush 前一致")
+    else:
+        print("CHECK content FAIL 回答与 flush 前不一致（数据损坏？）")
+except Exception as e:  # noqa: BLE001
+    print(f"CHECK deep ERROR {type(e).__name__}: {e}")
+PY
+)
+  echo "$DEEP_OUT" | sed 's/^/  /'
+  while IFS= read -r line; do
+    case "$line" in
+      "CHECK coverage PASS"*) ok "L3 读回覆盖完整（数据完整）" ;;
+      "CHECK coverage FAIL"*) bad "L3 读回覆盖不足（L3 数据缺失/传输失败）" ;;
+      "CHECK content PASS"*) ok "L3 读回内容与首次一致" ;;
+      "CHECK content FAIL"*) bad "L3 读回内容与首次不一致（数据损坏）" ;;
+      "CHECK deep ERROR"*) bad "数据完整性测试执行失败" ;;
+    esac
+  done <<< "$DEEP_OUT"
 fi
 
 # ---------- 汇总 ----------
