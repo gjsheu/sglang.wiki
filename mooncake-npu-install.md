@@ -1,3 +1,4 @@
+```shell
 #!/usr/bin/env bash
 # =============================================================================
 # install_mooncake_b100.sh — 一键安装 Mooncake（Ascend Direct，带 store）
@@ -250,3 +251,5 @@ echo "  1) 起 master: mooncake_master -rpc_port 50052 --metrics_port 9004 --evi
 echo "  2) 起 SGLang: 参考 /home/gjs/hicache-l3/qwen/launch_mooncake_tcp.sh（按需改 master 端口）"
 echo "  3) 验证:     curl -o /dev/null -w '%{http_code}' http://127.0.0.1:9827/health   # 期望 200"
 
+
+```
