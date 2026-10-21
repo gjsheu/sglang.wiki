@@ -15,6 +15,7 @@
 #     MODEL=/path/to/model   DEVICES=0,1   PORT=9827   MASTER_PORT=50052
 #     TP_SIZE=2   MEM_FRACTION=0.6   STORE_PROTOCOL=tcp|ascend   GLOBAL_SEG=8gb
 #     SGLANG_EXTRA_ARGS="--disable-cuda-graph"   # A5 上 graph capture 崩时加
+#     HICACHE_PREFETCH_POLICY=wait_complete      # 配合 verify 的 L3 读回校验（默认）
 # =============================================================================
 set -eo pipefail
 
@@ -82,6 +83,10 @@ source "$CANV"
 MF_LIB="$(python3 -c 'import memfabric_hybrid, os; print(os.path.join(os.path.dirname(memfabric_hybrid.__file__), "lib"))' 2>/dev/null || true)"
 [ -n "$MF_LIB" ] || { echo "ERROR: 未安装 memfabric_hybrid（需含 batch API 的版本）" >&2; exit 1; }
 export LD_LIBRARY_PATH="$MF_LIB:$LD_LIBRARY_PATH"
+# URMA/RDMA 数据面：未注册内存回退 copy 需要 HBM swap 缓冲（单位 MB）；
+# device_urma 不设置会报 "urmaSwapMemoryAllocator_ is not initialized, swap space size: 0"
+export MF_HYBM_URMA_SWAP_SPACE_SIZE=${MF_HYBM_URMA_SWAP_SPACE_SIZE:-512}
+export MF_HYBM_RDMA_SWAP_SPACE_SIZE=${MF_HYBM_RDMA_SWAP_SPACE_SIZE:-512}
 export MC_USE_TENT=1
 export MC_TENT_CONF="$TENT_CONF"
 export MF_PROTOCOL
@@ -130,6 +135,8 @@ nohup python3 -m sglang.launch_server \
   --enable-hierarchical-cache \
   --hicache-io-backend kernel_ascend \
   --hicache-mem-layout layer_first \
+  --enable-cache-report \
+  --hicache-storage-prefetch-policy "${HICACHE_PREFETCH_POLICY:-wait_complete}" \
   "${HICACHE_ARGS[@]}" $SGLANG_EXTRA_ARGS \
   --hicache-storage-backend mooncake \
   --hicache-storage-backend-extra-config "{\"master_server_address\":\"127.0.0.1:${MASTER_PORT}\",\"metadata_server\":\"P2PHANDSHAKE\",\"protocol\":\"${STORE_PROTOCOL}\",\"global_segment_size\":\"${GLOBAL_SEG}\",\"local_hostname\":\"127.0.0.1\"}" \
