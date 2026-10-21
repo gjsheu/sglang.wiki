@@ -37,6 +37,13 @@ PIP_INDEX=${PIP_INDEX:-}
 SKIP_BUILD=${SKIP_BUILD:-0}
 YLT_PREFETCH=${YLT_PREFETCH:-1}
 GH_MIRROR_PREFIX="${ASCEND_GITHUB_MIRROR_URLS:-}"
+INSECURE=${INSECURE:-0}
+
+# 企业代理 MITM（自签 CA）环境下 curl/git/pip 会证书校验失败：
+#   INSECURE=1 跳过证书校验；或把代理 CA 装到 /usr/local/share/ca-certificates/ 后
+#   update-ca-certificates
+CURL_TLS=""
+PIP_TRUSTED=""
 
 YLT_COMMIT=7801bc9ad9021781f15217552214e325a1cf7373
 YLT_SHA256=2a4b93c256c09fa84e1507bf4d5b33571ee47a4e2c65316ca255680ad3cdfc1e
@@ -63,7 +70,14 @@ run_to() {
   if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" "$t" "$@"; else "$@"; fi
 }
 
+if [ "$INSECURE" = "1" ]; then
+  CURL_TLS="-k"
+  export GIT_SSL_NO_VERIFY=1
+  PIP_TRUSTED="--trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host mirrors.tuna.tsinghua.edu.cn"
+fi
+
 info "install_mooncake_b100.sh 开始（源码: $MOONCAKE_SRC, 构建: $BUILD_ROOT）"
+[ "$INSECURE" = "1" ] && warn "INSECURE=1：已跳过 TLS 证书校验（curl -k / GIT_SSL_NO_VERIFY / pip --trusted-host）"
 
 # ----------------------------- 0. 预检 -----------------------------
 info "========== [0/6] 预检 =========="
@@ -130,7 +144,7 @@ else
   TMPD=$(mktemp -d)
   MSGPACK_OK=0
   for u in "$M_URL" "https://ghfast.top/https://github.com/msgpack/msgpack-c/archive/refs/tags/cpp-7.0.0.tar.gz" "https://kkgithub.com/msgpack/msgpack-c/archive/refs/tags/cpp-7.0.0.tar.gz"; do
-    if run_to 180 curl -fsSL -o "$TMPD/msgpack.tar.gz" "$u"; then
+    if run_to 180 curl $CURL_TLS -fsSL -o "$TMPD/msgpack.tar.gz" "$u"; then
       if tar -xzf "$TMPD/msgpack.tar.gz" -C "$TMPD" 2>/dev/null; then
         MSGPACK_OK=1; break
       fi
@@ -143,14 +157,17 @@ else
     info "msgpack-c 源码安装完成"
   else
     rm -rf "$TMPD"
-    die "msgpack-c 下载/安装失败（已尝试 github/ghfast/kkgithub）。请检查网络，或从其它机器拷贝
-    /usr/include/msgpack.hpp 与 /usr/include/msgpack/ 到本机后重跑。"
+    die "msgpack-c 下载/安装失败（已尝试 github/ghfast/kkgithub）。
+    若报 'self-signed certificate in certificate chain'（企业代理 MITM），请：
+      a) 加 export INSECURE=1 重跑（跳过证书校验），或
+      b) 把代理根证书安装到 /usr/local/share/ca-certificates/ 后 update-ca-certificates
+    或从其它机器拷贝 /usr/include/msgpack.hpp 与 /usr/include/msgpack/ 到本机后重跑。"
   fi
 fi
 
 # ----------------------------- 4. Python 构建后端 -----------------------------
 info "========== [4/6] 安装 Python 构建后端 =========="
-PIP_OPTS="--timeout 30 --retries 2"
+PIP_OPTS="--timeout 30 --retries 2 $PIP_TRUSTED"
 [ -n "$PIP_INDEX" ] && PIP_OPTS="$PIP_OPTS -i $PIP_INDEX"
 if ! run_to 300 python3 -m pip install $PIP_OPTS "scikit-build-core>=1.0" "pybind11>=2.13" "numpy>=1.24" "setuptools>=61" 2>&1 | tail -2; then
   warn "pip 默认源失败，改用 tuna pypi 重试"
@@ -187,7 +204,7 @@ if [ "$YLT_PREFETCH" = "1" ]; then
     mkdir -p "$YLT_SRC"
     YLT_DL=0
     for u in "$YLT_URL" "$YLT_URL_GHFAST" "$YLT_URL_KKGITHUB"; do
-      if run_to 300 curl -fsSL -o "$BUILD_ROOT/ylt.tar.gz" "$u"; then
+      if run_to 300 curl $CURL_TLS -fsSL -o "$BUILD_ROOT/ylt.tar.gz" "$u"; then
         if echo "$YLT_SHA256  $BUILD_ROOT/ylt.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
           tar -xzf "$BUILD_ROOT/ylt.tar.gz" -C "$YLT_SRC" --strip-components=1 2>/dev/null && YLT_DL=1
           [ "$YLT_DL" = "1" ] && break
@@ -250,6 +267,5 @@ echo "后续（容器内）："
 echo "  1) 起 master: mooncake_master -rpc_port 50052 --metrics_port 9004 --eviction_high_watermark_ratio=0.95"
 echo "  2) 起 SGLang: 参考 /home/gjs/hicache-l3/qwen/launch_mooncake_tcp.sh（按需改 master 端口）"
 echo "  3) 验证:     curl -o /dev/null -w '%{http_code}' http://127.0.0.1:9827/health   # 期望 200"
-
 
 ```
