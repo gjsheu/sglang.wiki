@@ -3,11 +3,11 @@
 #!/bin/bash
 # L3 命中 TTFT 测试（服务你自己起，本脚本只测）
 #   bash ttft_a5.sh mooncake
-#   LABEL=memcache URL=http://141.61.41.195:30000 SIZES="8192 16384 32768" ROUNDS=3 bash ttft_a5.sh
+#   LABEL=memcache URL=http://127.0.0.1:9827 SIZES="8192 16384 32768" ROUNDS=3 bash ttft_a5.sh
 # 环境变量：LABEL URL MODEL SIZES ROUNDS SETTLE
 set -uo pipefail
 LABEL=${1:-${LABEL:-test}}
-URL=${URL:-http://141.61.41.195:30000}
+URL=${URL:-http://127.0.0.1:9827}
 MODEL=${MODEL:-/mnt/share/w00936111/GLM-5.2-W8A8C8-mxfp8}
 SIZES=${SIZES:-"8192 16384 32768"}
 ROUNDS=${ROUNDS:-3}
