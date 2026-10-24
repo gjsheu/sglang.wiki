@@ -1,3 +1,5 @@
+```shell
+
 #!/bin/bash
 # =============================================================================
 # GLM-5.2-W8A8C8 双机混部 + HiCache L3 (mooncake store / MemFabric TENT)
@@ -92,3 +94,6 @@ JSON
         break
     fi
 done
+
+
+```
