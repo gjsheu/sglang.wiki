@@ -149,4 +149,5 @@ while IFS=$'\t' read -r T BODY REAL; do
     echo "        tokens: resp=$real_tok tokenizer≈$REAL  l3-min=${mn}ms  l3_cached=[${caches[*]}]"
 done < <(gen_bodies)
 
+
 ```
