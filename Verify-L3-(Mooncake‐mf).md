@@ -1,4 +1,5 @@
 ```shell
+
 #!/usr/bin/env bash
 # =============================================================================
 # verify_qwen_mooncake.sh — 验证 Qwen + mooncake L3 服务
@@ -13,6 +14,12 @@
 #   PORT=9827 bash verify_qwen_mooncake.sh
 #   SKIP_DEEP=1 bash verify_qwen_mooncake.sh    # 只做 1~3，跳过第 4 项
 # 环境变量：PORT(30000) LOG_DIR(脚本目录/logs) NEW_TOKENS(16) REPEATS(90) SKIP_DEEP(0)
+#           SETTLE_COLD(8) SETTLE_FLUSH(15) L3_RETRIES(3)
+#
+#   L2→L3 的写入是异步的（master 侧 Keys 会晚几秒到几十秒才出现），所以第 4 项
+#   flush 之后要等够并重试：SETTLE_COLD / SETTLE_FLUSH 是等待秒数，
+#   L3_RETRIES 是没命中时再等再试的次数。A5 URMA put 慢时用
+#   SETTLE_FLUSH=30 L3_RETRIES=5 再跑。
 #
 # 第 4 项要求 server 带（launch_mooncake_memfabric.sh 默认已带）：
 #   --hicache-storage-prefetch-policy wait_complete   # 冷读等 L3 prefetch 完成
@@ -26,7 +33,10 @@ PORT=${PORT:-30000}
 LOG_DIR=${LOG_DIR:-$DIR/logs}
 SKIP_DEEP=${SKIP_DEEP:-0}
 NEW_TOKENS=${NEW_TOKENS:-16}
-REPEATS=${REPEATS:-90}      # 第 4 项 prompt 重复次数，约 REPEATS*11 token
+REPEATS=${REPEATS:-90}             # 第 4 项 prompt 重复次数，约 REPEATS*11 token
+SETTLE_COLD=${SETTLE_COLD:-8}      # cold 之后等 L2→L3 落盘
+SETTLE_FLUSH=${SETTLE_FLUSH:-15}   # flush 之后等 L2→L3 落盘（put 是异步的）
+L3_RETRIES=${L3_RETRIES:-3}        # L3 没命中时再等再试的次数
 
 PASS=0; FAIL=0; WARN=0
 ok()   { echo "  [PASS] $*"; PASS=$((PASS+1)); }
@@ -114,12 +124,16 @@ fi
 # 判定：L3 命中的 output_ids 必须和 L1 命中逐 token 相同，cached_tokens 不能变少。
 # 两条命中路径的 prefill 形状完全一样（同样 P-128 命中 + 128 尾），
 # 所以这里可以要求严格相等；不等就是 L3 存储不忠实。
+# 注意：L2→L3 写入是异步的，flush 之后必须等够（SETTLE_FLUSH）并重试（L3_RETRIES），
+# 否则会把“还没落盘”误判成“L3 数据缺失”。
 echo ""
 echo "== 4. L3 一致性（L3 命中 vs L1 命中） =="
 if [ "$SKIP_DEEP" = "1" ]; then
   echo "  [INFO] SKIP_DEEP=1，跳过第 4 项"
 else
-  DEEP_OUT=$(API="$API" NEW="$NEW_TOKENS" REPEATS="$REPEATS" python3 - <<'PY'
+  DEEP_OUT=$(API="$API" NEW="$NEW_TOKENS" REPEATS="$REPEATS" \
+             SETTLE_COLD="$SETTLE_COLD" SETTLE_FLUSH="$SETTLE_FLUSH" \
+             L3_RETRIES="$L3_RETRIES" python3 - <<'PY'
 import json, os, sys, time, urllib.error, urllib.request, uuid
 
 API = os.environ["API"]
@@ -201,7 +215,7 @@ try:
     if r_cold["pt"] <= 0 or not r_cold["ids"]:
         print("CHECK deep ERROR cold 请求失败（见 server.log）")
         sys.exit(0)
-    time.sleep(3)                      # 等 write-through 落 L3
+    time.sleep(float(os.environ.get("SETTLE_COLD", "8")))   # 等 L2→L3 落盘
 
     r_l1 = gen(prompt)                 # L1/L2 命中，作为基准
     if r_l1["cached"] <= 0:
@@ -211,9 +225,19 @@ try:
     if not flush():
         print("CHECK deep ERROR /flush_cache 失败，无法隔离 L3")
         sys.exit(0)
-    time.sleep(2)
-
+    # flush 只负责清掉 L1/L2 并触发 L2→L3 写；put 是异步的（master 的 Keys 会晚
+    # 几秒到几十秒才出现），所以必须等够 + 重试，否则会误判成“L3 数据缺失”。
+    settle = float(os.environ.get("SETTLE_FLUSH", "15"))
+    retries = max(1, int(os.environ.get("L3_RETRIES", "3")))
+    time.sleep(settle)
     r_l3 = gen(prompt)                 # 命中只能来自 L3
+    tried = 1
+    while r_l3["cached"] <= 0 and tried < retries:
+        time.sleep(settle)
+        r_l3 = gen(prompt)
+        tried += 1
+    if tried > 1:
+        print(f"CHECK info L3 第 {tried} 次尝试才命中（间隔 {settle:.0f}s）")
     r_again = gen(prompt)
 
     print(f"CHECK info L1 cached={r_l1['cached']}/{r_l1['pt']} lp0={r_l1['lp0']}")
@@ -253,9 +277,14 @@ try:
               f"（prompt {r_l3['pt']}）")
     else:
         print(f"CHECK coverage FAIL L3 读回覆盖 {r_l3['cached']} < L1 {r_l1['cached']}"
-              f"（prompt {r_l3['pt']}，检查 prefetch_policy=wait_complete / 传输层）")
+              f"（prompt {r_l3['pt']}：先排除落盘延迟（加大 SETTLE_FLUSH/L3_RETRIES），"
+              f"再查 prefetch_policy=wait_complete 与传输层）")
 
-    if r_l3["ids"] == r_l1["ids"]:
+    if r_l3["cached"] <= 0:
+        print("CHECK content FAIL L3 完全没命中（cached=0），本次比较无意义："
+              "先确认 L3 真的写进去了（master 的 Keys / get_all_segments），"
+              "或加大 SETTLE_FLUSH")
+    elif r_l3["ids"] == r_l1["ids"]:
         print(f"CHECK content PASS L3 与 L1 逐 token 全等（{len(r_l1['ids'])} tokens，"
               f"cached {r_l1['cached']}/{r_l3['cached']}）")
     else:
@@ -282,7 +311,7 @@ PY
       "CHECK coverage PASS"*) ok "L3 读回的 token 数与 L1 命中一致（数据完整）" ;;
       "CHECK coverage FAIL"*) bad "L3 读回的 token 数比 L1 少（L3 数据缺失/传输失败）" ;;
       "CHECK content PASS"*)  ok "L3 命中输出与 L1 命中逐 token 一致" ;;
-      "CHECK content FAIL"*)  bad "L3 命中输出与 L1 命中不一致（L3 数据损坏）" ;;
+      "CHECK content FAIL"*)  bad "L3 命中输出与 L1 命中不一致（L3 数据损坏或未命中）" ;;
       "CHECK cold PASS"*)     ok "cold 与 L1 命中逐 token 一致（数值可复现）" ;;
       "CHECK cold INFO"*)     warn "cold 与 L1 命中不同（prefill 形状不同导致的数值差异，非缺陷；详见上面 top-k）" ;;
       "CHECK l1hit FAIL"*)    bad "L1 未命中，无法做 L3 对照" ;;
@@ -305,6 +334,5 @@ else
   echo " 结果: $PASS 项通过, $WARN 项警告, $FAIL 项失败 ❌（详见 $LOG_DIR/）"
   exit 1
 fi
-
 
 ```
